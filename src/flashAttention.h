@@ -9,7 +9,6 @@ template <typename T>
 __device__ __forceinline__ float fa_to_float(T x) {
     return static_cast<float>(x);
 }
-
 template <>
 __device__ __forceinline__ float fa_to_float<half>(half x) {
     return __half2float(x);
@@ -19,14 +18,13 @@ template <typename T>
 __device__ __forceinline__ T fa_from_float(float x) {
     return static_cast<T>(x);
 }
-
 template <>
 __device__ __forceinline__ half fa_from_float<half>(float x) {
     return __float2half_rn(x);
 }
 
-// Flash Attention kernel - simplified but correct implementation
-// Each block processes one query position for one head
+// Flash Attention kernel (naive, but correctness-focused)
+// Each block computes one (batch, head, q_pos)
 template <typename T>
 __global__ void flashAttentionKernel(
     const T* __restrict__ q,      // [batch_size, tgt_seq_len, query_heads, head_dim]
@@ -37,90 +35,88 @@ __global__ void flashAttentionKernel(
     int query_heads, int kv_heads, int head_dim, bool is_causal,
     float scale_factor) {
 
-    // Each block handles one query position for one head
     int batch_idx = blockIdx.z / query_heads;
-    int head_idx = blockIdx.z % query_heads;
+    int head_idx  = blockIdx.z % query_heads;
     int q_seq_idx = blockIdx.y;
-    // For grouped query attention: each kv_head serves (query_heads / kv_heads) query heads.
-    // (Tests assume query_heads % kv_heads == 0.)
-    int group_size = (kv_heads > 0) ? (query_heads / kv_heads) : 0;
-    int kv_head_idx = (group_size > 0) ? (head_idx / group_size) : 0;
 
-    if (batch_idx >= batch_size || q_seq_idx >= tgt_seq_len || head_idx >= query_heads) {
-        return;
-    }
+    if (batch_idx >= batch_size || q_seq_idx >= tgt_seq_len || head_idx >= query_heads) return;
+
+    // GQA: tests enforce query_heads % kv_heads == 0
+    int group_size  = (kv_heads > 0) ? (query_heads / kv_heads) : 0;
+    int kv_head_idx = (group_size > 0) ? (head_idx / group_size) : 0;
 
     int tid = threadIdx.x;
     int q_base = ((batch_idx * tgt_seq_len + q_seq_idx) * query_heads + head_idx) * head_dim;
     int o_base = q_base;
 
-    // Shared memory for attention scores
-    extern __shared__ float shared_mem[];
-    float* attn_scores = shared_mem;
+    extern __shared__ float attn_scores[]; // length src_seq_len
 
-    // Step 1: Compute QK^T for all key positions (parallelized over threads)
+    // 1) scores
     for (int k_seq_idx = tid; k_seq_idx < src_seq_len; k_seq_idx += blockDim.x) {
         float score = 0.0f;
+        int k_base = ((batch_idx * src_seq_len + k_seq_idx) * kv_heads + kv_head_idx) * head_dim;
         for (int d = 0; d < head_dim; ++d) {
-            int q_idx = q_base + d;
-            int k_idx = ((batch_idx * src_seq_len + k_seq_idx) * kv_heads + kv_head_idx) * head_dim + d;
-
-            float q_val = fa_to_float<T>(q[q_idx]);
-            float k_val = fa_to_float<T>(k[k_idx]);
-            score = fmaf(q_val, k_val, score);
+            float qv = fa_to_float<T>(q[q_base + d]);
+            float kv = fa_to_float<T>(k[k_base + d]);
+            score = fmaf(qv, kv, score);
         }
         score *= scale_factor;
-
-        // Apply causal masking (match common SDPA implementation: large negative)
-        if (is_causal && q_seq_idx < k_seq_idx) {
-            score = -FLT_MAX;
-        }
-
+        if (is_causal && q_seq_idx < k_seq_idx) score = -FLT_MAX;
         attn_scores[k_seq_idx] = score;
     }
     __syncthreads();
 
-    // Step 2: Find max score for numerical stability (parallel reduction)
-    __shared__ float max_vals[256];  // blockDim.x == 256
+    // 2) max (warp-shuffle reduction; 256 threads => 8 warps)
+    int lane = tid & 31;
+    int warp_id = tid >> 5;
     float thread_max = -FLT_MAX;
     for (int i = tid; i < src_seq_len; i += blockDim.x) {
         thread_max = fmaxf(thread_max, attn_scores[i]);
     }
-    max_vals[tid] = thread_max;
-    __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            max_vals[tid] = fmaxf(max_vals[tid], max_vals[tid + stride]);
-        }
-        __syncthreads();
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        thread_max = fmaxf(thread_max, __shfl_down_sync(0xffffffff, thread_max, offset));
     }
-    float max_score = max_vals[0];
+    __shared__ float warp_max[8];
+    if (lane == 0) warp_max[warp_id] = thread_max;
     __syncthreads();
+    float max_score = -FLT_MAX;
+    if (warp_id == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? warp_max[lane] : -FLT_MAX;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v = fmaxf(v, __shfl_down_sync(0xffffffff, v, offset));
+        }
+        if (lane == 0) warp_max[0] = v;
+    }
+    __syncthreads();
+    max_score = warp_max[0];
 
-    // Step 3: exp(score - max) (use fast intrinsic)
+    // 3) exp(score-max)
     for (int i = tid; i < src_seq_len; i += blockDim.x) {
         attn_scores[i] = __expf(attn_scores[i] - max_score);
     }
     __syncthreads();
 
-    // Step 4: Sum exp and normalize (parallel reduction)
-    __shared__ float sum_vals[256];
+    // 4) sum + normalize (warp-shuffle reduction)
     float thread_sum = 0.0f;
     for (int i = tid; i < src_seq_len; i += blockDim.x) {
         thread_sum += attn_scores[i];
     }
-    sum_vals[tid] = thread_sum;
-    __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            sum_vals[tid] += sum_vals[tid + stride];
-        }
-        __syncthreads();
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        thread_sum += __shfl_down_sync(0xffffffff, thread_sum, offset);
     }
-    float sum_exp = sum_vals[0];
+    __shared__ float warp_sum[8];
+    if (lane == 0) warp_sum[warp_id] = thread_sum;
     __syncthreads();
+    float sum_exp = 0.0f;
+    if (warp_id == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? warp_sum[lane] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v += __shfl_down_sync(0xffffffff, v, offset);
+        }
+        if (lane == 0) warp_sum[0] = v;
+    }
+    __syncthreads();
+    sum_exp = warp_sum[0];
 
     if (sum_exp > 0.0f) {
         float inv_sum = __fdividef(1.0f, sum_exp);
@@ -128,23 +124,18 @@ __global__ void flashAttentionKernel(
             attn_scores[i] *= inv_sum;
         }
     } else {
-        for (int i = tid; i < src_seq_len; i += blockDim.x) {
-            attn_scores[i] = 0.0f;
-        }
+        for (int i = tid; i < src_seq_len; i += blockDim.x) attn_scores[i] = 0.0f;
     }
     __syncthreads();
 
-    // Step 5: Compute output = attention_weights @ V
-    // Each thread computes one output dimension
+    // 5) output
     for (int d = tid; d < head_dim; d += blockDim.x) {
         float acc = 0.0f;
         for (int k_seq_idx = 0; k_seq_idx < src_seq_len; ++k_seq_idx) {
-            int v_idx = ((batch_idx * src_seq_len + k_seq_idx) * kv_heads + kv_head_idx) * head_dim + d;
-            float v_val = fa_to_float<T>(v[v_idx]);
-            acc = fmaf(attn_scores[k_seq_idx], v_val, acc);
+            int v_base = ((batch_idx * src_seq_len + k_seq_idx) * kv_heads + kv_head_idx) * head_dim;
+            float vv = fa_to_float<T>(v[v_base + d]);
+            acc = fmaf(attn_scores[k_seq_idx], vv, acc);
         }
-
-        // Write output
         o[o_base + d] = fa_from_float<T>(acc);
     }
 }

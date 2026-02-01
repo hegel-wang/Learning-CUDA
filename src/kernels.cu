@@ -163,7 +163,6 @@ void flashAttention(const std::vector<T>& h_q, const std::vector<T>& h_k,
     size_t shared_mem_size = src_seq_len * sizeof(float);
 
     // Calculate scale factor: 1 / sqrt(head_dim)
-    // Use rsqrtf to match common CUDA SDPA implementations more closely.
     float scale_factor = rsqrtf((float)head_dim);
 
     // Launch kernel
